@@ -107,11 +107,19 @@ mkdir -p "${patch_work_dir}"
     fi
   fi
 
-  # 主翻译器的 enable_user_dict 在雾凇中默认为 true；这里显式写补丁确保调频开启。
+  # 注入自学习调频脚本：用户每次上屏词条，脚本给用户词典该词累加计数，
+  # 使「选几次就记住、候选前移」。脚本放在 lua/ 下，由方案通过 lua_processor 挂载。
+  mkdir -p lua
+  cp "${CI_PRIMARY_REPOSITORY_PATH}/Resources/freqlearn/freq_learn.lua" lua/freq_learn.lua
+
+  # 主翻译器的 enable_user_dict 在雾凇中默认为 true；显式写补丁确保调频开启，
+  # 并把 freq_learn 处理器挂到处理器链末尾（只监听、不拦截按键，失败也不影响打字）。
   if [ -f rime_ice.schema.yaml ]; then
     cat > rime_ice.custom.yaml <<'YAML'
 patch:
   translator/enable_user_dict: true
+  engine/processors/+:
+    - lua_processor@*freq_learn
 YAML
   fi
 
