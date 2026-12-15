@@ -87,7 +87,8 @@ rm -rf "${patch_work_dir}"
 mkdir -p "${patch_work_dir}"
 (
   cd "${patch_work_dir}"
-  unzip -q "${input_scheme_cache_zip}"
+  # 此处已切换工作目录，必须用绝对路径引用仓库 .deps 下的缓存包
+  unzip -q "${CI_PRIMARY_REPOSITORY_PATH}/${input_scheme_cache_zip}"
   # 遍历所有 schema（wanxiang / 各类双拼 / 英文等），逐个生成同名 custom.yaml。
   find . -type f -name "*.schema.yaml" -print0 | while IFS= read -r -d '' schema_file; do
     custom_file="${schema_file%.schema.yaml}.custom.yaml"
