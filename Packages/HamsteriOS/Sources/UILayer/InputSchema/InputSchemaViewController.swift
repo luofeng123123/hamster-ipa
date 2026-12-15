@@ -8,11 +8,24 @@
 import Combine
 import HamsterUIKit
 import UIKit
+import UniformTypeIdentifiers
 
 /// 输入方案设置
 class InputSchemaViewController: NibLessViewController {
   private let inputSchemaViewModel: InputSchemaViewModel
   private let documentPickerViewController: UIDocumentPickerViewController
+  /// 「导入词库」文件选择器：支持 .dict.yaml / .txt / .zip
+  private lazy var userDictDocumentPicker: UIDocumentPickerViewController = {
+    let vc = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+    vc.delegate = self
+    vc.allowsMultipleSelection = false
+    if let iCloudURL = FileManager.default.url(forUbiquityContainerIdentifier: nil)?.appendingPathComponent("Documents") {
+      vc.directoryURL = iCloudURL
+    } else {
+      vc.directoryURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+    return vc
+  }()
   private lazy var cloudInputSchemaViewController: CloudInputSchemaViewController = .init(inputSchemaViewModel: inputSchemaViewModel)
   private lazy var remoteInputSchemaViewController: RemoteResourceListViewController = .init(
     kind: .inputSchema,
@@ -44,6 +57,7 @@ class InputSchemaViewController: NibLessViewController {
         guard let self else { return }
         switch $0 {
         case .documentPicker: self.presentDocumentPicker()
+        case .importUserDict: self.present(self.userDictDocumentPicker, animated: true, completion: nil)
         case .remoteInputSchema: self.presentRemoteInputSchema()
         case .remoteGrammarModel: self.presentRemoteGrammarModel()
         case .downloadCloudInputSchema: self.presentCloudInputSchema()
@@ -103,7 +117,11 @@ extension InputSchemaViewController: UIDocumentPickerDelegate {
       return
     }
     Task {
-      await self.inputSchemaViewModel.importZipFile(fileURL: urls[0])
+      if controller === userDictDocumentPicker {
+        await self.inputSchemaViewModel.importUserDict(fileURL: urls[0])
+      } else {
+        await self.inputSchemaViewModel.importZipFile(fileURL: urls[0])
+      }
     }
   }
 }

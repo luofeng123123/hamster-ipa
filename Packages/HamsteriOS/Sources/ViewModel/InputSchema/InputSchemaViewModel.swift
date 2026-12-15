@@ -19,6 +19,7 @@ public class InputSchemaViewModel {
 
   public enum PresentType {
     case documentPicker
+    case importUserDict
     case remoteInputSchema
     case remoteGrammarModel
     case downloadCloudInputSchema
@@ -261,6 +262,11 @@ extension InputSchemaViewModel {
         handler: { [unowned self] _ in self.presentDocumentPickerSubject.send(.documentPicker) }
       ),
       UIAction(
+        title: "导入词库",
+        image: UIImage(systemName: "text.badge.plus"),
+        handler: { [unowned self] _ in self.presentDocumentPickerSubject.send(.importUserDict) }
+      ),
+      UIAction(
         title: "方案下载",
         image: UIImage(systemName: "icloud.and.arrow.down"),
         handler: { [unowned self] _ in self.presentDocumentPickerSubject.send(.remoteInputSchema) }
@@ -442,4 +448,496 @@ public extension InputSchemaViewModel {
   static let copyright = "开源输入方案均来自：https://github.com/imfuxiao/HamsterInputSchemas 项目，希望将输入方案内置到小海输入的作者，可以提交 PR，或者联系我（morse.hsiao@gmail.com）。"
   // 单位： byte
   static let maxFileSize = 50 * 1024 * 1024
+}
+
+// MARK: - 第三方词库导入
+
+public extension InputSchemaViewModel {
+  /// 导入第三方词库（Rime `.dict.yaml`、`词 + 拼音` 文本词表，或其 zip 压缩包）。
+  /// 流程：解析词条 → 生成用户词典 `user_dict_N.dict.yaml` → 追加到当前方案主词典的 `import_tables` → 重新部署。
+  func importUserDict(fileURL: URL) async {
+    Logger.statistics.debug("importUserDict file: \(fileURL.path)")
+    await ProgressHUD.animate("正在解析词库……", AnimationType.circleRotateChase, interaction: false)
+    do {
+      let sandboxDir = FileManager.sandboxUserDataDirectory
+      let schemaId = rimeContext.currentSchema?.schemaId
+        ?? rimeContext.selectSchemas.first?.schemaId
+        ?? ""
+      let outcome = try await UserDictImporter.importDict(
+        sourceURL: fileURL,
+        sandboxDir: sandboxDir,
+        schemaId: schemaId
+      )
+
+      var hamsterConfiguration = HamsterAppDependencyContainer.shared.configuration
+      await ProgressHUD.animate("词库部署中……", interaction: false)
+      try rimeContext.deployment(configuration: &hamsterConfiguration)
+      HamsterAppDependencyContainer.shared.configuration = hamsterConfiguration
+
+      reloadTableStateSubject.send(true)
+
+      var message = "已导入 \(outcome.entryCount) 条"
+      if outcome.autoPronouncedCount > 0 {
+        message += "（\(outcome.autoPronouncedCount) 条自动注音）"
+      }
+      if outcome.skippedCount > 0 {
+        message += "，跳过 \(outcome.skippedCount) 条无效词条"
+      }
+      await ProgressHUD.success("词库导入成功：\(message)", interaction: false, delay: 3)
+    } catch {
+      Logger.statistics.error("importUserDict error: \(error.localizedDescription)")
+      await ProgressHUD.failed("词库导入失败：\(error.localizedDescription)", interaction: false, delay: 3.5)
+    }
+    try? FileManager.default.removeItem(at: fileURL)
+  }
+}
+
+private struct UserDictImportOutcome {
+  let dictName: String
+  let mainDictName: String
+  let entryCount: Int
+  let autoPronouncedCount: Int
+  let skippedCount: Int
+}
+
+/// 解析第三方词库并挂载到当前方案。
+private enum UserDictImporter {
+  /// 单次导入的词条上限，避免超大词库撑爆内存与部署时间
+  static let maxEntries = 500_000
+
+  private struct Entry {
+    let text: String
+    let code: String
+    let weight: Double?
+  }
+
+  private static let toneMap: [Character: Character] = [
+    "ā": "a", "á": "a", "ǎ": "a", "à": "a",
+    "ē": "e", "é": "e", "ě": "e", "è": "e",
+    "ī": "i", "í": "i", "ǐ": "i", "ì": "i",
+    "ō": "o", "ó": "o", "ǒ": "o", "ò": "o",
+    "ū": "u", "ú": "u", "ǔ": "u", "ù": "u",
+    "ü": "v", "ǖ": "v", "ǘ": "v", "ǚ": "v", "ǜ": "v",
+    "ń": "n", "ň": "n", "ǹ": "n", "ḿ": "m",
+  ]
+
+  static func importDict(sourceURL: URL, sandboxDir: URL, schemaId: String) async throws -> UserDictImportOutcome {
+    guard !schemaId.isEmpty else {
+      throw "未找到当前输入方案，请先在「输入方案设置」中选择一个方案"
+    }
+    let fm = FileManager.default
+    let tmpRoot = fm.temporaryDirectory
+      .appendingPathComponent("UserDictImport-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.createDirectory(override: true, dst: tmpRoot)
+    defer { try? fm.removeItem(at: tmpRoot) }
+
+    let sourceName = sourceURL.lastPathComponent
+    let lowerName = sourceName.lowercased()
+    var files: [URL] = []
+
+    if lowerName.hasSuffix(".zip") {
+      let unzipDir = tmpRoot.appendingPathComponent("unzipped", isDirectory: true)
+      try FileManager.createDirectory(override: true, dst: unzipDir)
+      try await fm.unzip(sourceURL, dst: unzipDir)
+
+      var containsSchema = false
+      if let enumerator = fm.enumerator(at: unzipDir, includingPropertiesForKeys: [.isRegularFileKey]) {
+        for case let url as URL in enumerator {
+          let name = url.lastPathComponent
+          if name.hasPrefix("._") || name == ".DS_Store" { continue }
+          let lower = name.lowercased()
+          if lower.hasSuffix(".schema.yaml") || lower == "default.yaml" || lower == "default.custom.yaml" {
+            containsSchema = true
+          }
+          if lower.hasSuffix(".dict.yaml") || lower.hasSuffix(".txt") {
+            files.append(url)
+          }
+        }
+      }
+      if containsSchema && files.isEmpty {
+        throw "这看起来是完整的输入方案包，请改用「导入方案」"
+      }
+      guard !files.isEmpty else {
+        throw "压缩包内没有找到词库文件（需为 .dict.yaml 或 .txt）"
+      }
+      files.sort { $0.path < $1.path }
+    } else if lowerName.hasSuffix(".dict.yaml") || lowerName.hasSuffix(".yaml") || lowerName.hasSuffix(".yml") {
+      files = [sourceURL]
+    } else if lowerName.hasSuffix(".txt") {
+      files = [sourceURL]
+    } else {
+      throw "不支持的文件类型，请选择 .dict.yaml、.txt 或 .zip 词库文件"
+    }
+
+    // 雾凇常用字表（字 → 拼音），用于给「纯词表（无拼音）」自动注音
+    let charPinyin = loadCharPinyin(sandboxDir: sandboxDir)
+
+    var entries: [Entry] = []
+    var seen = Set<String>()
+    var autoCount = 0
+    var skipped = 0
+
+    for file in files {
+      let content = try readText(file)
+      let lower = file.lastPathComponent.lowercased()
+      if lower.hasSuffix(".dict.yaml") || lower.hasSuffix(".yaml") || lower.hasSuffix(".yml") {
+        let parsed = parseDictYaml(content)
+        skipped += parsed.skipped
+        for entry in parsed.entries {
+          let key = entry.text + "\u{1F}" + entry.code
+          if seen.insert(key).inserted { entries.append(entry) }
+        }
+      } else {
+        let parsed = parsePlainText(content, charPinyin: charPinyin)
+        autoCount += parsed.autoCount
+        skipped += parsed.skipped
+        for entry in parsed.entries {
+          let key = entry.text + "\u{1F}" + entry.code
+          if seen.insert(key).inserted { entries.append(entry) }
+        }
+      }
+    }
+
+    guard !entries.isEmpty else {
+      throw "没有解析到有效词条。\n词库需为 Rime 的 .dict.yaml，或每行「词 拼音（可选词频）」的文本；纯词表会按常用字音自动注音，生僻字无法注音的会被跳过。"
+    }
+    guard entries.count <= maxEntries else {
+      throw "词条数 \(entries.count) 超过上限 \(maxEntries)，请拆分词库后分批导入"
+    }
+
+    let dictName = nextUserDictName(sandboxDir: sandboxDir)
+    let dictFileURL = sandboxDir.appendingPathComponent("\(dictName).dict.yaml")
+    let body = buildDictContent(name: dictName, sourceName: sourceName, entries: entries)
+    try body.write(to: dictFileURL, atomically: true, encoding: .utf8)
+
+    do {
+      let mainDictName = try attachDict(dictName: dictName, schemaId: schemaId, sandboxDir: sandboxDir)
+      return UserDictImportOutcome(
+        dictName: dictName,
+        mainDictName: mainDictName,
+        entryCount: entries.count,
+        autoPronouncedCount: autoCount,
+        skippedCount: skipped
+      )
+    } catch {
+      // 挂载失败时回滚刚写入的词典文件，避免留下未挂载的残留
+      try? fm.removeItem(at: dictFileURL)
+      throw error
+    }
+  }
+
+  // MARK: - 解析
+
+  private static func readText(_ url: URL) throws -> String {
+    let scoped = url.startAccessingSecurityScopedResource()
+    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+    let data = try Data(contentsOf: url)
+    if let text = String(data: data, encoding: .utf8) { return text }
+    if let text = String(data: data, encoding: .utf16) { return text }
+    throw "无法读取词库文件（需为 UTF-8 文本）：\(url.lastPathComponent)"
+  }
+
+  /// 解析 Rime 词典文件（`...` 之后为词条区）
+  private static func parseDictYaml(_ content: String) -> (entries: [Entry], skipped: Int) {
+    var entries: [Entry] = []
+    var skipped = 0
+    let lines = content.components(separatedBy: .newlines)
+    let hasBodySeparator = lines.contains { $0.trimmingCharacters(in: .whitespaces) == "..." }
+    var inBody = !hasBodySeparator
+    for rawLine in lines {
+      let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+      if line == "..." { inBody = true; continue }
+      guard inBody, !line.isEmpty, !line.hasPrefix("#") else { continue }
+      let cols = rawLine.components(separatedBy: "\t")
+      guard cols.count >= 2 else { continue }
+      let text = cols[0].trimmingCharacters(in: .whitespaces)
+      guard !text.isEmpty else { continue }
+      guard let code = normalizeCode(cols[1]) else { skipped += 1; continue }
+      var weight: Double?
+      if cols.count >= 3 {
+        weight = Double(cols[2].trimmingCharacters(in: .whitespaces))
+      }
+      entries.append(Entry(text: text, code: code, weight: weight))
+    }
+    return (entries, skipped)
+  }
+
+  /// 解析纯文本词表：支持「词<Tab>拼音<Tab>词频」、「词 拼音 词频」、纯词列表
+  private static func parsePlainText(
+    _ content: String,
+    charPinyin: [Character: String]
+  ) -> (entries: [Entry], autoCount: Int, skipped: Int) {
+    var entries: [Entry] = []
+    var autoCount = 0
+    var skipped = 0
+
+    for rawLine in content.components(separatedBy: .newlines) {
+      let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+      if line.isEmpty || line.hasPrefix("#") || line.hasPrefix("//") || line == "---" { continue }
+
+      if line.contains("\t") {
+        let cols = rawLine.components(separatedBy: "\t").map { $0.trimmingCharacters(in: .whitespaces) }
+        guard let text = cols.first, !text.isEmpty else { continue }
+        var weight: Double?
+        var codeCols = Array(cols.dropFirst())
+        if codeCols.count >= 2, let last = codeCols.last, let w = Double(last) {
+          weight = w
+          codeCols.removeLast()
+        }
+        if let code = normalizeCode(codeCols.joined(separator: " ")) {
+          entries.append(Entry(text: text, code: code, weight: weight))
+        } else if let auto = autoCode(for: text, charPinyin: charPinyin) {
+          entries.append(Entry(text: text, code: auto, weight: weight))
+          autoCount += 1
+        } else {
+          skipped += 1
+        }
+        continue
+      }
+
+      let tokens = line.split(whereSeparator: { $0 == " " || $0 == "\u{3000}" }).map(String.init)
+      guard !tokens.isEmpty else { continue }
+
+      if tokens.count == 1 {
+        if let auto = autoCode(for: tokens[0], charPinyin: charPinyin) {
+          entries.append(Entry(text: tokens[0], code: auto, weight: nil))
+          autoCount += 1
+        } else {
+          skipped += 1
+        }
+        continue
+      }
+
+      // 第一列是词，后面是拼音（可能带词频）
+      let rest = Array(tokens.dropFirst())
+      var weight: Double?
+      var codeTokens = rest
+      if codeTokens.count >= 2, let last = codeTokens.last, let w = Double(last) {
+        weight = w
+        codeTokens.removeLast()
+      }
+      if let code = normalizeCode(codeTokens.joined(separator: " ")) {
+        entries.append(Entry(text: tokens[0], code: code, weight: weight))
+      } else if tokens.allSatisfy({ isCJKCandidate($0) }) {
+        // 一行多个纯词（空格分隔），逐个自动注音
+        for token in tokens {
+          if let auto = autoCode(for: token, charPinyin: charPinyin) {
+            entries.append(Entry(text: token, code: auto, weight: nil))
+            autoCount += 1
+          } else {
+            skipped += 1
+          }
+        }
+      } else {
+        skipped += 1
+      }
+    }
+    return (entries, autoCount, skipped)
+  }
+
+  private static func isCJKCandidate(_ token: String) -> Bool {
+    !token.isEmpty && token.unicodeScalars.allSatisfy { $0.value >= 0x4E00 && $0.value <= 0x9FFF }
+  }
+
+  /// 用常用字表给词逐字注音（多音字取字表首读音）
+  private static func autoCode(for text: String, charPinyin: [Character: String]) -> String? {
+    guard !text.isEmpty, !charPinyin.isEmpty else { return nil }
+    var syllables: [String] = []
+    syllables.reserveCapacity(text.count)
+    for ch in text {
+      guard let pinyin = charPinyin[ch] else { return nil }
+      syllables.append(pinyin)
+    }
+    return syllables.joined(separator: " ")
+  }
+
+  /// 读取 cn_dicts/8105.dict.yaml，得到 字 → 拼音 映射
+  private static func loadCharPinyin(sandboxDir: URL) -> [Character: String] {
+    let candidates = [
+      sandboxDir.appendingPathComponent("cn_dicts/8105.dict.yaml"),
+      sandboxDir.appendingPathComponent("8105.dict.yaml"),
+    ]
+    for url in candidates {
+      guard let content = try? String(contentsOf: url, encoding: .utf8) else { continue }
+      var map: [Character: String] = [:]
+      var inBody = false
+      for rawLine in content.components(separatedBy: .newlines) {
+        let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        if line == "..." { inBody = true; continue }
+        guard inBody, !line.isEmpty, !line.hasPrefix("#") else { continue }
+        let cols = rawLine.components(separatedBy: "\t")
+        guard cols.count >= 2 else { continue }
+        let chars = Array(cols[0].trimmingCharacters(in: .whitespaces))
+        guard chars.count == 1, let first = chars.first else { continue }
+        guard let code = normalizeCode(cols[1]), !code.isEmpty else { continue }
+        if map[first] == nil { map[first] = code }
+      }
+      if !map.isEmpty { return map }
+    }
+    return [:]
+  }
+
+  /// 归一化拼音编码：去声调、数字调转分隔、ü→v、压缩空白、只允许 a-z 与 v
+  private static func normalizeCode(_ raw: String) -> String? {
+    guard !raw.isEmpty else { return nil }
+    var out = String()
+    out.reserveCapacity(raw.count)
+    for ch in raw.lowercased() {
+      if let mapped = toneMap[ch] {
+        out.append(mapped)
+      } else if ch.isNumber {
+        out.append(" ")
+      } else if ch == " " || ch == "\t" || ch == "'" || ch == "’" || ch == "‘" || ch == "`" || ch == "-" {
+        out.append(" ")
+      } else if ch.isASCII && ch.isLetter {
+        out.append(ch)
+      } else {
+        return nil
+      }
+    }
+    let tokens = out.split(separator: " ").map(String.init)
+    guard !tokens.isEmpty else { return nil }
+    return tokens.joined(separator: " ")
+  }
+
+  // MARK: - 写入与挂载
+
+  private static func nextUserDictName(sandboxDir: URL) -> String {
+    var maxIndex = 0
+    let prefix = "user_dict_"
+    let suffix = ".dict.yaml"
+    if let names = try? FileManager.default.contentsOfDirectory(atPath: sandboxDir.path) {
+      for name in names {
+        guard name.hasPrefix(prefix), name.hasSuffix(suffix) else { continue }
+        let mid = name.dropFirst(prefix.count).dropLast(suffix.count)
+        if let n = Int(mid), n > maxIndex { maxIndex = n }
+      }
+    }
+    return "\(prefix)\(maxIndex + 1)"
+  }
+
+  private static func buildDictContent(name: String, sourceName: String, entries: [Entry]) -> String {
+    let formatter = ISO8601DateFormatter()
+    var lines: [String] = []
+    lines.reserveCapacity(entries.count + 8)
+    lines.append("# 由 Hamster「导入词库」生成，来源：\(sourceName)，时间：\(formatter.string(from: Date()))")
+    lines.append("---")
+    lines.append("name: \(name)")
+    lines.append("version: \"1\"")
+    lines.append("sort: by_weight")
+    lines.append("...")
+    lines.append("")
+    for entry in entries {
+      if let weight = entry.weight {
+        lines.append("\(entry.text)\t\(entry.code)\t\(formatWeight(weight))")
+      } else {
+        lines.append("\(entry.text)\t\(entry.code)")
+      }
+    }
+    return lines.joined(separator: "\n") + "\n"
+  }
+
+  private static func formatWeight(_ w: Double) -> String {
+    if w == w.rounded() && abs(w) < 1e15 { return String(Int(w)) }
+    return String(w)
+  }
+
+  /// 找到当前方案的主词典文件，并把 user dict 追加进其 import_tables
+  private static func attachDict(dictName: String, schemaId: String, sandboxDir: URL) throws -> String {
+    let fm = FileManager.default
+    var mainDictName = schemaId
+    let schemaURL = sandboxDir.appendingPathComponent("\(schemaId).schema.yaml")
+    if let schemaContent = try? String(contentsOf: schemaURL, encoding: .utf8),
+       let name = translatorDictionaryName(from: schemaContent)
+    {
+      mainDictName = name
+    }
+
+    let dictURL = sandboxDir.appendingPathComponent("\(mainDictName).dict.yaml")
+    guard fm.fileExists(atPath: dictURL.path) else {
+      throw "找不到当前方案的词库文件 \(mainDictName).dict.yaml，请先执行一次「重新部署」后再导入"
+    }
+    let original = try String(contentsOf: dictURL, encoding: .utf8)
+    let patched = try patchImportTables(in: original, dictName: dictName)
+    if patched != original {
+      try patched.write(to: dictURL, atomically: true, encoding: .utf8)
+    }
+    return mainDictName
+  }
+
+  /// 从 schema.yaml 中读取 translator/dictionary 对应的主词典名
+  private static func translatorDictionaryName(from schemaContent: String) -> String? {
+    let lines = schemaContent.components(separatedBy: .newlines)
+    var inTranslator = false
+    var translatorIndent = 0
+    for rawLine in lines {
+      let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+      let indent = rawLine.prefix { $0 == " " || $0 == "\t" }.count
+      if trimmed == "translator:" {
+        inTranslator = true
+        translatorIndent = indent
+        continue
+      }
+      if inTranslator {
+        if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+        if indent <= translatorIndent { break }
+        if trimmed.hasPrefix("dictionary:") {
+          var value = String(trimmed.dropFirst("dictionary:".count))
+            .trimmingCharacters(in: .whitespaces)
+          if let hash = value.firstIndex(of: "#") {
+            value = String(value[..<hash]).trimmingCharacters(in: .whitespaces)
+          }
+          value = value.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+          if !value.isEmpty { return value }
+        }
+      }
+    }
+    return nil
+  }
+
+  /// 把 `- dictName` 追加到主词典 yaml 的 import_tables 末尾（幂等）
+  private static func patchImportTables(in content: String, dictName: String) throws -> String {
+    var lines = content.components(separatedBy: "\n")
+    let alreadyAttached = lines.contains { raw in
+      let t = raw.trimmingCharacters(in: .whitespaces)
+      return t == "- \(dictName)" || t == "- \"\(dictName)\"" || t == "- '\(dictName)'"
+    }
+    if alreadyAttached { return content }
+
+    if let headerIndex = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == "import_tables:" }) {
+      let headerIndent = lines[headerIndex].prefix { $0 == " " }.count
+      var lastIndex = headerIndex
+      var itemIndent = String(repeating: " ", count: headerIndent + 2)
+      var i = headerIndex + 1
+      while i < lines.count {
+        let raw = lines[i]
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty { break }
+        let indent = raw.prefix { $0 == " " }.count
+        let isItem = trimmed.hasPrefix("- ") || trimmed == "-"
+        if isItem && indent >= headerIndent {
+          if lastIndex == headerIndex {
+            itemIndent = String(repeating: " ", count: indent)
+          }
+          lastIndex = i
+          i += 1
+          continue
+        }
+        if trimmed.hasPrefix("#") && indent > headerIndent {
+          i += 1
+          continue
+        }
+        break
+      }
+      lines.insert("\(itemIndent)- \(dictName)", at: lastIndex + 1)
+      return lines.joined(separator: "\n")
+    }
+
+    if let endIndex = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == "..." }) {
+      lines.insert("- \(dictName)", at: endIndex)
+      lines.insert("import_tables:", at: endIndex)
+      return lines.joined(separator: "\n")
+    }
+    throw "当前方案词库文件格式不支持自动挂载（缺少 import_tables 与 ... 标记）"
+  }
 }
