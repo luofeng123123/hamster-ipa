@@ -107,19 +107,28 @@ mkdir -p "${patch_work_dir}"
     fi
   fi
 
-  # 注入自学习调频脚本：用户每次上屏词条，脚本给用户词典该词累加计数，
-  # 使「选几次就记住、候选前移」。脚本放在 lua/ 下，由方案通过 lua_processor 挂载。
+  # 注入选择记忆脚本（lua_filter）：上屏时记下「输入码 -> 选中的词」，
+  # 再次输入同一编码时把记过的词排到最前，实现「选几次就记住」。
+  # 挂载方式必须是 engine/filters（lua_filter），不是 processors——
+  # process_key_event 只处理按键，无法重排候选。
   mkdir -p lua
   cp "${CI_PRIMARY_REPOSITORY_PATH}/Resources/freqlearn/freq_learn.lua" lua/freq_learn.lua
 
-  # 主翻译器的 enable_user_dict 在雾凇中默认为 true；显式写补丁确保调频开启，
-  # 并把 freq_learn 处理器挂到处理器链末尾（只监听、不拦截按键，失败也不影响打字）。
-  if [ -f rime_ice.schema.yaml ]; then
+  # 主翻译器的 enable_user_dict 在雾凇中默认为 true；显式写补丁确保原生调频
+  # 也开启，并把 freq_learn 过滤器挂到过滤器链末尾。
+  if [ -f rime_ice.custom.yaml ] && grep -q '^patch:' rime_ice.custom.yaml; then
+    # 方案包已带自定义补丁：只在既有 patch 末尾追加，避免覆盖用户原有配置
+    cat >> rime_ice.custom.yaml <<'YAML'
+  translator/enable_user_dict: true
+  engine/filters/+:
+    - lua_filter@*freq_learn
+YAML
+  else
     cat > rime_ice.custom.yaml <<'YAML'
 patch:
   translator/enable_user_dict: true
-  engine/processors/+:
-    - lua_processor@*freq_learn
+  engine/filters/+:
+    - lua_filter@*freq_learn
 YAML
   fi
 
