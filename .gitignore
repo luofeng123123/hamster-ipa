@@ -1,0 +1,42 @@
+.DS_Store
+.build
+.swiftpm
+.netrc
+/lib
+.vscode
+.plum
+.deps
+.HamsterInputSchemas
+Resources/SharedSupport/*.zip
+*.zip
+*.tgz
+build/
+DerivedData/
+
+# xcode gitignore
+# https://github.com/github/gitignore/blob/main/Global/Xcode.gitignore
+## User settings
+xcuserdata/
+*.xcuserstate
+## Xcode 8 and earlier
+*.xcscmblueprint
+*.xccheckout
+## Build artifacts
+*.ipa
+*.dSYM.zip
+*.dSYM
+*.hmap
+*.moved-aside
+## Xcode Cloud
+Hamster.xcodeproj/xcshareddata/xcodecloud/
+
+.history
+.tmp
+package/
+
+# SwiftPM (keep root Xcode workspace Package.resolved, ignore local sub-packages)
+/Packages/**/Package.resolved
+
+# VueJS
+/Packages/HamsterFileServer/Front/node_modules
+/Packages/HamsterFileServer/Front/dist/*
