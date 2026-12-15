@@ -65,10 +65,15 @@ mkdir -p "${CI_PRIMARY_REPOSITORY_PATH}/Resources/SharedSupport"
   zip -r SharedSupport.zip ./*
 ) && cp "${DST_PATH}/SharedSupport.zip" "${CI_PRIMARY_REPOSITORY_PATH}/Resources/SharedSupport/"
 
-# 内置方案：从 Release 直接下载预置方案包 wanxiang-mini（CC BY 4.0）
+# 内置方案：改用雾凇拼音 rime-ice 的预编译方案包（词频驱动，选词即可调频记忆）。
+# 注意：为避免改动 Xcode 工程对内置 zip 文件名的引用（wanxiang-mini.zip），
+# 这里沿用该文件名，但实际内容是雾凇方案。默认方案 id 由 HamsterConstants 改为 rime_ice。
+# 雾凇为 GPL-3.0，仅供个人自签使用。
 input_scheme_name=wanxiang-mini
-input_scheme_release_url="https://github.com/imfuxiao/${input_scheme_name}/releases/latest/download/${input_scheme_name}.zip"
-input_scheme_cache_zip=".deps/${input_scheme_name}.zip"
+rime_ice_tag="2026.06.30"
+rime_ice_asset="full_compiled.zip"
+input_scheme_release_url="https://github.com/iDvel/rime-ice/releases/download/${rime_ice_tag}/${rime_ice_asset}"
+input_scheme_cache_zip=".deps/rime-ice-full-compiled.zip"
 
 if [ -z "${no_download}" ]; then
   rm -f "${input_scheme_cache_zip}"
@@ -77,28 +82,46 @@ elif [ ! -f "${input_scheme_cache_zip}" ]; then
   echo "no_download is set, but ${input_scheme_cache_zip} does not exist." >&2
   exit 1
 fi
-cp "${input_scheme_cache_zip}" "${CI_PRIMARY_REPOSITORY_PATH}/Resources/SharedSupport/${input_scheme_name}.zip"
 
-# 为内置方案的每个 schema 注入 custom.yaml 补丁，开启用户词典调频（学习记忆）。
-# 万象方案默认 translator/enable_user_dict: false，选词上屏不会写入用户词库，
-# 候选顺序永远不变；这里在构建阶段补上 true，使 IPA 开箱即用支持记忆。
-patch_work_dir="${OUTPUT}/wanxiang-mini-patch"
+# 解压并归一化目录结构：内置方案要求文件直接位于 zip 根目录（initSandboxUserDataDirectory
+# 使用 unzipItem 直接解压，不会剥离外层目录）。若 release 包带单层外层目录则上提。
+patch_work_dir="${OUTPUT}/rime-ice-builtin"
 rm -rf "${patch_work_dir}"
 mkdir -p "${patch_work_dir}"
 (
   cd "${patch_work_dir}"
   # 此处已切换工作目录，必须用绝对路径引用仓库 .deps 下的缓存包
   unzip -q "${CI_PRIMARY_REPOSITORY_PATH}/${input_scheme_cache_zip}"
-  # 遍历所有 schema（wanxiang / 各类双拼 / 英文等），逐个生成同名 custom.yaml。
-  find . -type f -name "*.schema.yaml" -print0 | while IFS= read -r -d '' schema_file; do
-    custom_file="${schema_file%.schema.yaml}.custom.yaml"
-    if [ ! -f "${custom_file}" ]; then
-      cat > "${custom_file}" <<'YAML'
+  # 去掉 __MACOSX 等垃圾
+  rm -rf __MACOSX
+  # 若解压后只有一个顶层目录且其中含 *.schema.yaml，则把内容上提到根目录
+  top_dirs=$(find . -mindepth 1 -maxdepth 1 -type d ! -name build)
+  top_files=$(find . -mindepth 1 -maxdepth 1 -type f)
+  if [ -z "${top_files}" ] && [ "$(echo "${top_dirs}" | wc -l)" -eq 1 ]; then
+    only_dir=$(echo "${top_dirs}" | sed 's#^\./##')
+    if [ -n "$(find "./${only_dir}" -maxdepth 1 -name '*.schema.yaml' -print -quit)" ]; then
+      shopt -s dotglob
+      mv "./${only_dir}"/* .
+      shopt -u dotglob
+      rmdir "./${only_dir}"
+    fi
+  fi
+
+  # 主翻译器的 enable_user_dict 在雾凇中默认为 true；这里显式写补丁确保调频开启。
+  if [ -f rime_ice.schema.yaml ]; then
+    cat > rime_ice.custom.yaml <<'YAML'
 patch:
   translator/enable_user_dict: true
 YAML
-    fi
-  done
+  fi
+
+  # 只启用雾凇方案：写 default.custom.yaml，避免默认方案列表出现其它方案或残留万象。
+  cat > default.custom.yaml <<'YAML'
+patch:
+  schema_list:
+    - schema: rime_ice
+YAML
+
   rm -f "${CI_PRIMARY_REPOSITORY_PATH}/Resources/SharedSupport/${input_scheme_name}.zip"
   zip -qr "${CI_PRIMARY_REPOSITORY_PATH}/Resources/SharedSupport/${input_scheme_name}.zip" .
 )

@@ -32,11 +32,11 @@ public enum HamsterConstants {
   /// RIME 内置输入方案及配置zip包
   public static let inputSchemaZipFile = "SharedSupport.zip"
 
-  /// 默认内置输入方案目录/包名（CC BY 4.0）
+  /// 默认内置输入方案目录/包名（自定义构建：包名为 wanxiang-mini.zip，内容为雾凇拼音）
   public static let defaultRimeSchemaName = "wanxiang-mini"
 
-  /// 默认内置输入方案 schema_id
-  public static let defaultRimeSchemaId = "wanxiang"
+  /// 默认内置输入方案 schema_id（雾凇拼音，词频驱动）
+  public static let defaultRimeSchemaId = "rime_ice"
 
   /// 仓内置用户方案 zip 包文件名
   public static let userDataZipFile = "\(defaultRimeSchemaName).zip"
