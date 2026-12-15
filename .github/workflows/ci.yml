@@ -10,9 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: "运行器标签（macos-15 / macos-15-intel 等）"
+        description: "运行器标签（macos-15-intel / macos-15 / macos-14 等）"
         required: false
-        default: "macos-15"
+        default: "macos-15-intel"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.run_id }}
@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 120
     steps:
       - name: Checkout
@@ -89,14 +89,14 @@ jobs:
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Hamster-unsigned-ipa-${{ inputs.runner || 'macos-15' }}
+          name: Hamster-unsigned-ipa-${{ inputs.runner || 'macos-15-intel' }}
           path: Hamster-unsigned.ipa
           if-no-files-found: error
 
       - name: Upload xcarchive
         uses: actions/upload-artifact@v4
         with:
-          name: Hamster-ios-arm64-xcarchive-${{ inputs.runner || 'macos-15' }}
+          name: Hamster-ios-arm64-xcarchive-${{ inputs.runner || 'macos-15-intel' }}
           path: Hamster.xcarchive.tgz
           if-no-files-found: error
 
